@@ -11,11 +11,14 @@ from PyQt5.QtWidgets import (
 from PyQt5.QtGui import QIcon, QPixmap, QImage, QKeySequence
 from PyQt5.QtCore import Qt, QSize
 
+APP_VERSION = "1.1.0"
+
 
 class PageListWidget(QListWidget):
-    def __init__(self, zoom_callback, parent=None):
+    def __init__(self, zoom_callback, before_drop_callback=None, parent=None):
         super().__init__(parent)
         self.zoom_callback = zoom_callback
+        self.before_drop_callback = before_drop_callback
 
     def wheelEvent(self, event):
         if event.modifiers() & Qt.ControlModifier:
@@ -28,15 +31,28 @@ class PageListWidget(QListWidget):
         else:
             super().wheelEvent(event)
 
+    def dropEvent(self, event):
+        if event.source() == self and self.before_drop_callback:
+            self.before_drop_callback()
+        super().dropEvent(event)
+
 
 class PDFStudio(QMainWindow):
     def __init__(self, initial_files=None):
         super().__init__()
-        self.setWindowTitle("PDF Studio - Organizar & Compactar")
-        self.resize(1100, 720)
+        self.setWindowTitle(f"PDF Studio v{APP_VERSION} - Organizar & Compactar")
+        self.resize(1180, 720)
         self.zoom_factor = 1.0
 
-        self.list_widget = PageListWidget(self.change_zoom)
+        self._undo_stack = []
+        self._redo_stack = []
+        self._max_history = 50
+        self._icon_cache = {}
+
+        self.list_widget = PageListWidget(
+            self.change_zoom,
+            before_drop_callback=self._record_undo_state
+        )
         self.list_widget.setViewMode(QListWidget.IconMode)
         self.list_widget.setResizeMode(QListWidget.Adjust)
         self.list_widget.setMovement(QListWidget.Snap)
@@ -46,16 +62,29 @@ class PDFStudio(QMainWindow):
         self._apply_grid_dimensions()
         self.setCentralWidget(self.list_widget)
 
-        # Atalho da tecla Delete para remover páginas selecionadas
+        # Atalhos de teclado
         self.shortcut_delete = QShortcut(QKeySequence(Qt.Key_Delete), self.list_widget)
         self.shortcut_delete.activated.connect(self.remove_selected)
 
+        self.shortcut_undo = QShortcut(QKeySequence.Undo, self)
+        self.shortcut_undo.activated.connect(self.undo)
+
+        self.shortcut_redo = QShortcut(QKeySequence.Redo, self)
+        self.shortcut_redo.activated.connect(self.redo)
+
+        self.shortcut_redo_alt = QShortcut(QKeySequence("Ctrl+Y"), self)
+        self.shortcut_redo_alt.activated.connect(self.redo)
+
+        self.shortcut_duplicate = QShortcut(QKeySequence("Ctrl+D"), self.list_widget)
+        self.shortcut_duplicate.activated.connect(self.duplicate_selected)
+
         self._setup_toolbar()
+        self._update_history_actions()
 
         if initial_files:
             for f in initial_files:
                 if os.path.isfile(f) and f.lower().endswith(".pdf"):
-                    self.load_pdf(f)
+                    self.load_pdf(f, record_history=False)
 
     def _apply_grid_dimensions(self):
         icon_w = int(150 * self.zoom_factor)
@@ -72,6 +101,20 @@ class PDFStudio(QMainWindow):
         act_add.triggered.connect(self.dialog_add_pdfs)
         tb.addAction(act_add)
 
+        tb.addSeparator()
+
+        self.act_undo = QAction("↩️ Desfazer", self)
+        self.act_undo.setToolTip("Desfazer última ação (Ctrl+Z)")
+        self.act_undo.triggered.connect(self.undo)
+        tb.addAction(self.act_undo)
+
+        self.act_redo = QAction("↪️ Refazer", self)
+        self.act_redo.setToolTip("Refazer ação desfeita (Ctrl+Y)")
+        self.act_redo.triggered.connect(self.redo)
+        tb.addAction(self.act_redo)
+
+        tb.addSeparator()
+
         act_rot_l = QAction("↺ Girar -90°", self)
         act_rot_l.triggered.connect(lambda: self.rotate_selected(-90))
         tb.addAction(act_rot_l)
@@ -80,7 +123,13 @@ class PDFStudio(QMainWindow):
         act_rot_r.triggered.connect(lambda: self.rotate_selected(90))
         tb.addAction(act_rot_r)
 
-        act_del = QAction("🗑️ Remover (Del)", self)
+        act_dup = QAction("📑 Duplicar", self)
+        act_dup.setToolTip("Duplicar páginas selecionadas (Ctrl+D)")
+        act_dup.triggered.connect(self.duplicate_selected)
+        tb.addAction(act_dup)
+
+        act_del = QAction("🗑️ Remover", self)
+        act_del.setToolTip("Remover páginas selecionadas (Del)")
         act_del.triggered.connect(self.remove_selected)
         tb.addAction(act_del)
 
@@ -114,15 +163,90 @@ class PDFStudio(QMainWindow):
         act_save.triggered.connect(self.save_pdf)
         tb.addAction(act_save)
 
-    def _render_icon(self, filepath, page_num, rotation):
+    # --- Histórico (Desfazer / Refazer) ---
+
+    def _capture_state(self):
+        state = []
+        for i in range(self.list_widget.count()):
+            item = self.list_widget.item(i)
+            meta = dict(item.data(Qt.UserRole))
+            state.append({
+                "text": item.text(),
+                "meta": meta
+            })
+        return state
+
+    def _record_undo_state(self):
+        state = self._capture_state()
+        if self._undo_stack and self._undo_stack[-1] == state:
+            return
+        self._undo_stack.append(state)
+        if len(self._undo_stack) > self._max_history:
+            self._undo_stack.pop(0)
+        self._redo_stack.clear()
+        self._update_history_actions()
+
+    def _restore_state(self, state):
+        self.list_widget.clear()
+        opened_docs = {}
+        for entry in state:
+            meta = dict(entry["meta"])
+            icon = self._get_icon(meta["path"], meta["page"], meta["rotation"], opened_docs)
+            item = QListWidgetItem(icon, entry["text"])
+            item.setData(Qt.UserRole, meta)
+            self.list_widget.addItem(item)
+        for d in opened_docs.values():
+            d.close()
+
+    def _update_history_actions(self):
+        self.act_undo.setEnabled(len(self._undo_stack) > 0)
+        self.act_redo.setEnabled(len(self._redo_stack) > 0)
+
+    def undo(self):
+        if not self._undo_stack:
+            return
+        current_state = self._capture_state()
+        self._redo_stack.append(current_state)
+        previous_state = self._undo_stack.pop()
+        self._restore_state(previous_state)
+        self._update_history_actions()
+
+    def redo(self):
+        if not self._redo_stack:
+            return
+        current_state = self._capture_state()
+        self._undo_stack.append(current_state)
+        next_state = self._redo_stack.pop()
+        self._restore_state(next_state)
+        self._update_history_actions()
+
+    # --- Renderização e Cache ---
+
+    def _get_icon(self, filepath, page_num, rotation, opened_docs=None):
+        cache_key = (filepath, page_num, rotation, self.zoom_factor)
+        if cache_key in self._icon_cache:
+            return self._icon_cache[cache_key]
+
         scale = 0.35 * self.zoom_factor
-        doc = pymupdf.open(filepath)
+        close_after = False
+        if opened_docs is not None:
+            if filepath not in opened_docs:
+                opened_docs[filepath] = pymupdf.open(filepath)
+            doc = opened_docs[filepath]
+        else:
+            doc = pymupdf.open(filepath)
+            close_after = True
+
         page = doc[page_num]
         page.set_rotation(rotation)
         pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale))
         img = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format_RGB888)
         icon = QIcon(QPixmap.fromImage(img))
-        doc.close()
+
+        if close_after:
+            doc.close()
+
+        self._icon_cache[cache_key] = icon
         return icon
 
     def change_zoom(self, delta):
@@ -134,58 +258,89 @@ class PDFStudio(QMainWindow):
         self._apply_grid_dimensions()
 
         opened_docs = {}
-        scale = 0.35 * self.zoom_factor
         for i in range(self.list_widget.count()):
             item = self.list_widget.item(i)
             meta = item.data(Qt.UserRole)
-            src = meta["path"]
-            if src not in opened_docs:
-                opened_docs[src] = pymupdf.open(src)
-            page = opened_docs[src][meta["page"]]
-            page.set_rotation(meta["rotation"])
-            pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale))
-            img = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format_RGB888)
-            item.setIcon(QIcon(QPixmap.fromImage(img)))
+            icon = self._get_icon(meta["path"], meta["page"], meta["rotation"], opened_docs)
+            item.setIcon(icon)
 
         for d in opened_docs.values():
             d.close()
+
+    # --- Manipulação de Páginas ---
 
     def dialog_add_pdfs(self):
         files, _ = QFileDialog.getOpenFileNames(
             self, "Selecionar Arquivos PDF", "", "Arquivos PDF (*.pdf)"
         )
+        if not files:
+            return
+        self._record_undo_state()
         for f in files:
-            self.load_pdf(f)
+            self.load_pdf(f, record_history=False)
 
-    def load_pdf(self, filepath):
+    def load_pdf(self, filepath, record_history=True):
+        if record_history:
+            self._record_undo_state()
         doc = pymupdf.open(filepath)
         filename = os.path.basename(filepath)
-        scale = 0.35 * self.zoom_factor
+        opened_docs = {filepath: doc}
         for page_num in range(len(doc)):
-            page = doc[page_num]
-            pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale))
-            img = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format_RGB888)
-            icon = QIcon(QPixmap.fromImage(img))
-
+            initial_rot = doc[page_num].rotation % 360
+            icon = self._get_icon(filepath, page_num, initial_rot, opened_docs)
             item = QListWidgetItem(icon, f"{filename}\nPág. {page_num + 1}")
             item.setData(Qt.UserRole, {
                 "path": filepath,
                 "page": page_num,
-                "rotation": 0
+                "rotation": initial_rot
             })
             self.list_widget.addItem(item)
         doc.close()
 
     def rotate_selected(self, angle):
-        for item in self.list_widget.selectedItems():
-            meta = item.data(Qt.UserRole)
+        selected = self.list_widget.selectedItems()
+        if not selected:
+            return
+        self._record_undo_state()
+        opened_docs = {}
+        for item in selected:
+            meta = dict(item.data(Qt.UserRole))
             meta["rotation"] = (meta["rotation"] + angle) % 360
             item.setData(Qt.UserRole, meta)
-            item.setIcon(self._render_icon(meta["path"], meta["page"], meta["rotation"]))
+            item.setIcon(self._get_icon(meta["path"], meta["page"], meta["rotation"], opened_docs))
+        for d in opened_docs.values():
+            d.close()
+
+    def duplicate_selected(self):
+        selected = self.list_widget.selectedItems()
+        if not selected:
+            return
+        self._record_undo_state()
+
+        rows = sorted([self.list_widget.row(item) for item in selected], reverse=True)
+        self.list_widget.clearSelection()
+
+        inserted_items = []
+        for row in rows:
+            orig_item = self.list_widget.item(row)
+            meta = dict(orig_item.data(Qt.UserRole))
+            clone_item = QListWidgetItem(orig_item.icon(), orig_item.text())
+            clone_item.setData(Qt.UserRole, meta)
+            self.list_widget.insertItem(row + 1, clone_item)
+            inserted_items.append(clone_item)
+
+        for clone in inserted_items:
+            clone.setSelected(True)
 
     def remove_selected(self):
-        for item in self.list_widget.selectedItems():
+        selected = self.list_widget.selectedItems()
+        if not selected:
+            return
+        self._record_undo_state()
+        for item in selected:
             self.list_widget.takeItem(self.list_widget.row(item))
+
+    # --- Exportação ---
 
     def save_pdf(self):
         if self.list_widget.count() == 0:
@@ -209,8 +364,7 @@ class PDFStudio(QMainWindow):
             if src_path not in opened_docs:
                 opened_docs[src_path] = pymupdf.open(src_path)
             out_doc.insert_pdf(opened_docs[src_path], from_page=meta["page"], to_page=meta["page"])
-            if meta["rotation"] != 0:
-                out_doc[-1].set_rotation(meta["rotation"])
+            out_doc[-1].set_rotation(meta["rotation"])
 
         for d in opened_docs.values():
             d.close()
