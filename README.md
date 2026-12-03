@@ -15,6 +15,6 @@ Aplicativo desktop leve para **reordenar, unir, girar, excluir páginas e compac
 
 ## Instalação (Linux Mint / Ubuntu)
 
-    git clone [https://github.com/SEU_USUARIO/pdf-studio.git](https://github.com/SEU_USUARIO/pdf-studio.git)
+    git clone [https://github.com/marcfelt/pdf-studio.git](https://github.com/marcfelt/pdf-studio.git)
     cd pdf-studio
     ./install.sh
