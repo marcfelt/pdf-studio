@@ -17,7 +17,7 @@ from PyQt5.QtWidgets import (
 from PyQt5.QtGui import (
     QIcon, QPixmap, QImage, QKeySequence, QDesktopServices, QPainter, QTransform, QColor
 )
-from PyQt5.QtCore import Qt, QSize, QThread, pyqtSignal, QUrl, QByteArray
+from PyQt5.QtCore import Qt, QSize, QThread, pyqtSignal, QUrl, QByteArray, QTranslator, QLocale, QLibraryInfo
 from PyQt5.QtSvg import QSvgRenderer
 
 try:
@@ -28,12 +28,13 @@ except ImportError:
 
 HAS_OCRMYPDF = shutil.which("ocrmypdf") is not None
 HAS_LIBREOFFICE = shutil.which("libreoffice") is not None
-APP_VERSION = "1.8.0"
+APP_VERSION = "1.9.0"
 
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tif", ".tiff")
 CONFIG_DIR = os.path.expanduser("~/.config/pdf-studio")
 RECENT_FILE = os.path.join(CONFIG_DIR, "recent.json")
 SETTINGS_FILE = os.path.join(CONFIG_DIR, "settings.json")
+SESSION_FILE = os.path.join(CONFIG_DIR, "session.json")
 
 SVG_ICONS = {
     "add": '<path d="M12 5v14M5 12h14"/>',
@@ -394,6 +395,9 @@ class SaveOptionsDialog(QDialog):
         self.chk_clean_meta = QCheckBox("Remover metadados (autor, título, datas ocultas)")
         form.addRow(self.chk_clean_meta)
 
+        self.chk_separate = QCheckBox("Salvar em PDFs separados (um por arquivo original)")
+        form.addRow(self.chk_separate)
+
         self.chk_pwd = QCheckBox("Proteger PDF com senha (AES-256)")
         form.addRow(self.chk_pwd)
 
@@ -415,6 +419,7 @@ class SaveOptionsDialog(QDialog):
             "page_numbers": self.chk_num.isChecked(),
             "watermark": self.edit_wm.text().strip() if self.chk_wm.isChecked() else "",
             "clean_meta": self.chk_clean_meta.isChecked(),
+            "separate": self.chk_separate.isChecked(),
             "password": self.edit_pwd.text() if self.chk_pwd.isChecked() else "",
         }
 
@@ -605,7 +610,7 @@ class PDFStudio(QMainWindow):
         self.lbl_status = QLabel("Total: 0 página(s)  |  Selecionadas: 0")
         self.status_bar.addPermanentWidget(self.lbl_status)
 
-        QShortcut(QKeySequence.Open, self).activated.connect(self.dialog_add_pdfs)
+        QShortcut(QKeySequence.Open, self).activated.connect(self.dialog_add_files)
         QShortcut(QKeySequence.Save, self).activated.connect(self.save_pdf)
         QShortcut(QKeySequence.SelectAll, self.list_widget).activated.connect(self.list_widget.selectAll)
         QShortcut(QKeySequence(Qt.Key_Delete), self.list_widget).activated.connect(self.remove_selected)
@@ -709,6 +714,32 @@ class PDFStudio(QMainWindow):
                 }
                 QToolButton:hover { background-color: #323946; border-color: #4C566A; }
                 QToolButton:disabled { color: #6B7280; }
+                
+                QCheckBox {
+                    color: #E5E9F0; spacing: 8px; font-size: 12px;
+                }
+                QCheckBox::indicator {
+                    width: 16px; height: 16px; border-radius: 4px;
+                    border: 1px solid #6B7280; background-color: #2E3440;
+                }
+                QCheckBox::indicator:hover {
+                    border-color: #60A5FA;
+                }
+                QCheckBox::indicator:checked {
+                    background-color: #3B82F6; border: 1px solid #60A5FA;
+                }
+                QLineEdit {
+                    background-color: #2E3440; color: #E5E9F0;
+                    border: 1px solid #4C566A; border-radius: 5px; padding: 4px 8px;
+                }
+                QLineEdit:disabled {
+                    background-color: #232832; color: #6B7280; border-color: #3B4252;
+                }
+                QComboBox QAbstractItemView {
+                    background-color: #252A34; color: #E5E9F0;
+                    border: 1px solid #4C566A; selection-background-color: #3B82F6;
+                    selection-color: #FFFFFF; outline: none;
+                }
                 QComboBox {
                     background-color: #2E3440; border: 1px solid #4C566A;
                     border-radius: 6px; padding: 4px 8px; color: #E5E9F0; font-size: 12px;
@@ -762,6 +793,32 @@ class PDFStudio(QMainWindow):
                 QToolButton:hover { background-color: #E3E8F0; border-color: #CBD5E1; }
                 QToolButton:pressed { background-color: #D1D9E6; }
                 QToolButton:disabled { color: #9CA3AF; }
+                
+                QCheckBox {
+                    color: #1F2937; spacing: 8px; font-size: 12px;
+                }
+                QCheckBox::indicator {
+                    width: 16px; height: 16px; border-radius: 4px;
+                    border: 1px solid #94A3B8; background-color: #FFFFFF;
+                }
+                QCheckBox::indicator:hover {
+                    border-color: #3B82F6;
+                }
+                QCheckBox::indicator:checked {
+                    background-color: #2563EB; border: 1px solid #2563EB;
+                }
+                QLineEdit {
+                    background-color: #FFFFFF; color: #1F2937;
+                    border: 1px solid #CBD5E1; border-radius: 5px; padding: 4px 8px;
+                }
+                QLineEdit:disabled {
+                    background-color: #F1F5F9; color: #94A3B8;
+                }
+                QComboBox QAbstractItemView {
+                    background-color: #FFFFFF; color: #1F2937;
+                    border: 1px solid #CBD5E1; selection-background-color: #DBEAFE;
+                    selection-color: #1E3A8A; outline: none;
+                }
                 QComboBox {
                     background-color: #FFFFFF; border: 1px solid #CBD5E1;
                     border-radius: 6px; padding: 4px 8px; color: #1F2937; font-size: 12px;
@@ -843,7 +900,7 @@ class PDFStudio(QMainWindow):
 
         # --- Menu Arquivo ---
         m_file = menubar.addMenu("Arquivo")
-        m_file.addAction("Adicionar PDFs… (Ctrl+O)", self.dialog_add_pdfs)
+        m_file.addAction("Adicionar Arquivos… (Ctrl+O)", self.dialog_add_files)
         m_file.addAction("Inserir imagem(ns) como página…", self.dialog_add_images)
         if hasattr(self, "merge_folder_alphabetical"):
             m_file.addAction("Mesclar pasta inteira (ordem alfabética)…", self.merge_folder_alphabetical)
@@ -856,6 +913,8 @@ class PDFStudio(QMainWindow):
         m_file.addAction("Salvar PDF Pesquisável (OCR)…", self.export_searchable_pdf)
         m_file.addAction("Exportar para Word (.docx)…", self.export_docx)
         m_file.addAction("Exportar páginas para imagem (PNG/JPG)…", self.export_to_images)
+        m_file.addSeparator()
+        m_file.addAction("Imprimir direto…", self.print_assembled_pdf)
         m_file.addSeparator()
         m_file.addAction("Sair", self.close)
 
@@ -883,6 +942,9 @@ class PDFStudio(QMainWindow):
         m_tools.addAction("Extrair páginas selecionadas…", self.extract_selected_pdf)
         m_tools.addAction("Dividir PDF em vários arquivos…", self.split_pdf)
         m_tools.addAction("Inserir página em branco (A4)", self.insert_blank_page)
+        m_tools.addAction("Gerar página de capa (A4)…", self.insert_cover_page)
+        m_tools.addAction("Exportar N-up (2 ou 4 págs por folha)…", self.export_nup_pdf)
+        m_tools.addAction("Recortar margens brancas (Auto-Crop)", self.toggle_autocrop_selected)
         m_tools.addSeparator()
         m_tools.addAction("Carimbo de texto (PAGO, CONFERIDO…)…", self.apply_text_stamp)
         m_tools.addAction("Carimbar assinatura (PNG)…", self.apply_signature_image)
@@ -907,9 +969,17 @@ class PDFStudio(QMainWindow):
         m_view.addAction("Diminuir zoom", lambda: self.change_zoom(-0.15))
         m_view.addSeparator()
         m_view.addAction("Alternar Modo Claro / Escuro", self.toggle_dark_mode)
+        m_view.addSeparator()
+        fmenu = m_view.addMenu("Filtrar por etiqueta")
+        fmenu.addAction("Mostrar todas", lambda: self.filter_by_tag(None))
+        fmenu.addAction("Apenas Amarelo — Revisar", lambda: self.filter_by_tag("revisar"))
+        fmenu.addAction("Apenas Verde — Aprovado", lambda: self.filter_by_tag("aprovado"))
+        fmenu.addAction("Apenas Vermelho — Descartar", lambda: self.filter_by_tag("descartar"))
 
         # --- Menu Ajuda ---
         m_help = menubar.addMenu("Ajuda")
+        m_help.addAction("Atualizar pelo GitHub…", self.update_from_github)
+        m_help.addSeparator()
         m_help.addAction("Sobre o PDF Studio…", self.show_about_dialog)
 
         # --- Barra de Ferramentas enxuta (sem quebrar linha) ---
@@ -919,12 +989,8 @@ class PDFStudio(QMainWindow):
         self.addToolBar(tb)
 
         self._add_tb_action(
-            tb, "add", "Adicionar PDFs", "Adicionar arquivos PDF (Ctrl+O)",
-            self.dialog_add_pdfs, color="#2563EB"
-        )
-        self._add_tb_action(
-            tb, "batch", "Lote → PDF", "Converter vários arquivos Office/LibreOffice para PDF",
-            self.batch_convert_to_pdf, color="#0F766E"
+            tb, "add", "Adicionar Arquivos", "Adicionar PDFs, imagens, Word, planilhas ou apresentações (Ctrl+O)",
+            self.dialog_add_files, color="#2563EB"
         )
 
         tb.addSeparator()
@@ -1009,6 +1075,8 @@ class PDFStudio(QMainWindow):
                     badges.append("ASSINADO")
                 elif st.get("kind") == "redact" and "TARJA" not in badges:
                     badges.append("TARJA")
+                elif st.get("kind") == "crop" and "CROP" not in badges:
+                    badges.append("CROP")
             suffix = f"\n[{' • '.join(badges)}]" if badges else ""
             item.setText(f"#{i + 1}  {base_label}{suffix}")
         self._update_status_bar()
@@ -1160,6 +1228,54 @@ class PDFStudio(QMainWindow):
         for p in valid_imgs:
             self.load_image(p, record_history=False)
         self._renumber_items()
+
+
+    def dialog_add_files(self):
+        filtro = (
+            "Todos os suportados (*.pdf *.docx *.doc *.odt *.rtf *.txt *.xlsx *.xls *.ods *.csv *.pptx *.ppt *.odp *.png *.jpg *.jpeg *.bmp *.webp *.tif *.tiff);;"
+            "Arquivos PDF (*.pdf);;"
+            "Textos / Word (*.docx *.doc *.odt *.rtf *.txt);;"
+            "Planilhas / Excel (*.xlsx *.xls *.ods *.csv);;"
+            "Apresentações (*.pptx *.ppt *.odp);;"
+            "Imagens (*.png *.jpg *.jpeg *.bmp *.webp *.tif *.tiff);;"
+            "Todos os arquivos (*.*)"
+        )
+        start_dir = self._last_dir or os.path.expanduser("~")
+        files, _ = QFileDialog.getOpenFileNames(
+            self, "Adicionar Arquivos ao PDF Studio", start_dir, filtro
+        )
+        if not files:
+            return
+        self._last_dir = os.path.dirname(files[0])
+        self._save_settings()
+
+        pdfs = [f for f in files if f.lower().endswith(".pdf")]
+        imgs = [f for f in files if f.lower().endswith(IMAGE_EXTS)]
+        office = [f for f in files if f not in pdfs and f not in imgs]
+
+        if pdfs or imgs:
+            self._record_undo_state()
+            for p in pdfs:
+                self.load_pdf(p, record_history=False)
+            for im in imgs:
+                self.load_image(im, record_history=False)
+            self._renumber_items()
+
+        if office:
+            if not HAS_LIBREOFFICE:
+                QMessageBox.critical(
+                    self, "LibreOffice não encontrado",
+                    "Para importar documentos Office/LibreOffice, instale:\n"
+                    "sudo apt install libreoffice-writer libreoffice-calc libreoffice-impress"
+                )
+                return
+            tmp_dir = tempfile.mkdtemp(prefix="pdfstudio_batch_")
+            self._batch_tmp_dir = tmp_dir
+            self._show_progress("Convertendo Arquivos", f"Convertendo {len(office)} arquivo(s) para PDF...")
+            self._worker = BatchToPdfWorker(office, tmp_dir)
+            self._worker.status.connect(self._progress_dialog.setLabelText)
+            self._worker.finished.connect(self._on_batch_finished)
+            self._worker.start()
 
     def dialog_add_pdfs(self):
         files, _ = QFileDialog.getOpenFileNames(self, "Selecionar Arquivos PDF", "", "Arquivos PDF (*.pdf)")
@@ -1384,6 +1500,28 @@ class PDFStudio(QMainWindow):
 
             if kind == "blank":
                 page = out_doc.new_page(width=595, height=842)
+            elif kind == "cover":
+                page = out_doc.new_page(width=595, height=842)
+                title = meta.get("cover_title", "DOCUMENTO")
+                subtitle = meta.get("cover_subtitle", "")
+                date_str = meta.get("cover_date", datetime.now().strftime("%d/%m/%Y"))
+                page.draw_rect(pymupdf.Rect(42, 42, 553, 800), color=(0.2, 0.3, 0.45), width=2)
+                page.insert_textbox(
+                    pymupdf.Rect(64, 290, 531, 390), title,
+                    fontsize=28, fontname="hebo", color=(0.12, 0.18, 0.28),
+                    align=pymupdf.TEXT_ALIGN_CENTER
+                )
+                if subtitle:
+                    page.insert_textbox(
+                        pymupdf.Rect(74, 400, 521, 470), subtitle,
+                        fontsize=15, fontname="helv", color=(0.3, 0.35, 0.42),
+                        align=pymupdf.TEXT_ALIGN_CENTER
+                    )
+                page.insert_textbox(
+                    pymupdf.Rect(74, 710, 521, 750), f"Gerado em {date_str}",
+                    fontsize=11, fontname="helv", color=(0.4, 0.45, 0.5),
+                    align=pymupdf.TEXT_ALIGN_CENTER
+                )
             elif kind == "image":
                 img_doc = pymupdf.open(meta["path"])
                 pdf_bytes = img_doc.convert_to_pdf()
@@ -1403,6 +1541,21 @@ class PDFStudio(QMainWindow):
                 page.set_rotation(meta["rotation"])
                 if len(page.get_text("text").strip()) < 10:
                     pages_without_text += 1
+
+            if any(st.get("kind") == "crop" for st in meta.get("stamps", [])) and kind == "pdf":
+                blocks = page.get_text("blocks")
+                if blocks:
+                    x0 = min(b[0] for b in blocks)
+                    y0 = min(b[1] for b in blocks)
+                    x1 = max(b[2] for b in blocks)
+                    y1 = max(b[3] for b in blocks)
+                    pad = 16
+                    cb = pymupdf.Rect(
+                        max(page.rect.x0, x0 - pad), max(page.rect.y0, y0 - pad),
+                        min(page.rect.x1, x1 + pad), min(page.rect.y1, y1 + pad)
+                    )
+                    if cb.width > 50 and cb.height > 50:
+                        page.set_cropbox(cb)
 
             # Aplica carimbos e assinaturas
             rect = page.rect
@@ -1451,6 +1604,28 @@ class PDFStudio(QMainWindow):
         items = [self.list_widget.item(i) for i in range(self.list_widget.count())]
         return self._build_document_from_items(items, page_numbers=page_numbers, watermark=watermark)
 
+
+    def _ask_save_file(self, title, default_name, file_filter, ext):
+        start_dir = self._last_dir or os.path.expanduser("~")
+        default_path = os.path.join(start_dir, default_name)
+        out_path, _ = QFileDialog.getSaveFileName(self, title, default_path, file_filter)
+        if not out_path:
+            return ""
+        if not out_path.lower().endswith(ext):
+            out_path += ext
+        self._last_dir = os.path.dirname(out_path)
+        self._save_settings()
+        return out_path
+
+    def _ask_save_folder(self, title):
+        start_dir = self._last_dir or os.path.expanduser("~")
+        out_dir = QFileDialog.getExistingDirectory(self, title, start_dir)
+        if not out_dir:
+            return ""
+        self._last_dir = out_dir
+        self._save_settings()
+        return out_dir
+
     def _default_output_basename(self):
         for i in range(self.list_widget.count()):
             meta = self.list_widget.item(i).data(Qt.UserRole)
@@ -1466,14 +1641,12 @@ class PDFStudio(QMainWindow):
             QMessageBox.information(self, "Aviso", "Selecione ao menos uma página para extrair.")
             return
         selected_sorted = sorted(selected, key=lambda it: self.list_widget.row(it))
-        out_path, _ = QFileDialog.getSaveFileName(
-            self, "Extrair Páginas Selecionadas",
-            f"{self._default_output_basename()}_Extrato.pdf", "Arquivos PDF (*.pdf)"
+        out_path = self._ask_save_file(
+            "Salvar páginas extraídas", f"{self._default_output_basename()}_Extrato.pdf",
+            "Arquivos PDF (*.pdf)", ".pdf"
         )
         if not out_path:
             return
-        if not out_path.lower().endswith(".pdf"):
-            out_path += ".pdf"
         out_doc, _ = self._build_document_from_items(selected_sorted)
         out_doc.save(out_path, garbage=4, deflate=True)
         out_doc.close()
@@ -1486,10 +1659,15 @@ class PDFStudio(QMainWindow):
         step, ok = QInputDialog.getInt(self, "Dividir PDF", "Páginas por arquivo:", value=1, min=1, max=total)
         if not ok:
             return
-        out_dir = QFileDialog.getExistingDirectory(self, "Pasta para salvar os PDFs divididos")
+        base, ok_b = QInputDialog.getText(
+            self, "Dividir PDF", "Nome base para os arquivos:", text=self._default_output_basename()
+        )
+        if not ok_b or not base.strip():
+            return
+        base = base.strip()
+        out_dir = self._ask_save_folder("Salvar PDFs divididos — Escolher pasta")
         if not out_dir:
             return
-        base = self._default_output_basename()
         items = [self.list_widget.item(i) for i in range(total)]
         created = 0
         for part_idx, start in enumerate(range(0, total, step), start=1):
@@ -1509,10 +1687,15 @@ class PDFStudio(QMainWindow):
         fmt, ok = QInputDialog.getItem(self, "Formato", "Formato de saída:", ["PNG", "JPG"], 0, False)
         if not ok:
             return
-        out_dir = QFileDialog.getExistingDirectory(self, "Pasta para salvar as imagens")
+        base, ok_b = QInputDialog.getText(
+            self, "Exportar imagens", "Nome base para as imagens:", text=self._default_output_basename()
+        )
+        if not ok_b or not base.strip():
+            return
+        base = base.strip()
+        out_dir = self._ask_save_folder("Salvar imagens — Escolher pasta")
         if not out_dir:
             return
-        base = self._default_output_basename()
         doc, _ = self._build_document_from_items(items)
         for idx, page in enumerate(doc, start=1):
             page.get_pixmap(matrix=pymupdf.Matrix(2.0, 2.0)).save(
@@ -1539,10 +1722,31 @@ class PDFStudio(QMainWindow):
         files, _ = QFileDialog.getOpenFileNames(self, "Selecionar arquivos para PDF", "", filtro)
         if not files:
             return
-        out_dir = QFileDialog.getExistingDirectory(self, "Pasta de destino", os.path.dirname(files[0]))
-        if not out_dir:
-            return
-        self._last_batch_out_dir = out_dir
+        self._batch_merge_output = None
+        if len(files) == 1:
+            base = os.path.splitext(os.path.basename(files[0]))[0]
+            default_out = os.path.join(os.path.dirname(files[0]), f"{base}.pdf")
+            out_path, _ = QFileDialog.getSaveFileName(
+                self, "Salvar PDF convertido", default_out, "Arquivos PDF (*.pdf)"
+            )
+            if not out_path:
+                return
+            if not out_path.lower().endswith(".pdf"):
+                out_path += ".pdf"
+            self._batch_merge_output = out_path
+            out_dir = tempfile.mkdtemp(prefix="pdfstudio_batch_")
+        else:
+            dlg = QFileDialog(self, "Escolher pasta de destino para os PDFs", os.path.dirname(files[0]))
+            dlg.setFileMode(QFileDialog.Directory)
+            dlg.setOption(QFileDialog.ShowDirsOnly, True)
+            dlg.setOption(QFileDialog.DontUseNativeDialog, True)
+            dlg.setLabelText(QFileDialog.Accept, "Salvar nesta pasta")
+            dlg.setLabelText(QFileDialog.Reject, "Cancelar")
+            if dlg.exec_() != QDialog.Accepted:
+                return
+            out_dir = dlg.selectedFiles()[0]
+
+        self._last_batch_out_dir = os.path.dirname(self._batch_merge_output) if self._batch_merge_output else out_dir
         self._show_progress("Convertendo em Lote", f"Preparando {len(files)} arquivo(s)...")
         self._worker = BatchToPdfWorker(files, out_dir)
         self._worker.status.connect(self._progress_dialog.setLabelText)
@@ -1551,6 +1755,25 @@ class PDFStudio(QMainWindow):
 
     def _on_batch_finished(self, generated, failed):
         self._close_progress()
+        merge_out = getattr(self, "_batch_merge_output", None)
+        self._batch_merge_output = None
+
+        if merge_out and generated:
+            if len(generated) == 1:
+                shutil.move(generated[0], merge_out)
+            else:
+                merged = pymupdf.open()
+                for p in generated:
+                    doc = pymupdf.open(p)
+                    merged.insert_pdf(doc)
+                    doc.close()
+                merged.save(merge_out, garbage=4, deflate=True)
+                merged.close()
+            tmp_dir = os.path.dirname(generated[0])
+            if tmp_dir.startswith(tempfile.gettempdir()):
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+            generated = [merge_out]
+
         msg = f"Conversão concluída!\n\nPDFs gerados: {len(generated)}"
         if failed:
             msg += f"\nFalhas: {len(failed)}\n\n" + "\n".join(failed[:5])
@@ -1591,13 +1814,46 @@ class PDFStudio(QMainWindow):
         if opts_dlg.exec_() != QDialog.Accepted:
             return
         opts = opts_dlg.get_options()
-        out_path, _ = QFileDialog.getSaveFileName(
-            self, "Salvar PDF Final", f"{self._default_output_basename()}_Final.pdf", "Arquivos PDF (*.pdf)"
+        if opts.get("separate"):
+            out_dir = self._ask_save_folder("Salvar PDFs separados — Escolher pasta")
+            if not out_dir:
+                return
+            groups = {}
+            order = []
+            for i in range(self.list_widget.count()):
+                it = self.list_widget.item(i)
+                src = it.data(Qt.UserRole).get("path", "") or f"sem_arquivo_{i}"
+                if src not in groups:
+                    groups[src] = []
+                    order.append(src)
+                groups[src].append(it)
+            saved = 0
+            for src in order:
+                base = os.path.splitext(os.path.basename(src))[0] if os.path.isfile(src) else f"Documento_{saved + 1}"
+                out_file = os.path.join(out_dir, f"{base}.pdf")
+                doc_part, _ = self._build_document_from_items(
+                    groups[src], page_numbers=opts["page_numbers"], watermark=opts["watermark"]
+                )
+                if opts["clean_meta"]:
+                    doc_part.set_metadata({})
+                skw = {"garbage": 4, "deflate": True}
+                if opts["password"]:
+                    skw.update({"encryption": pymupdf.PDF_ENCRYPT_AES_256, "user_pw": opts["password"], "owner_pw": opts["password"]})
+                doc_part.save(out_file, **skw)
+                doc_part.close()
+                saved += 1
+            QMessageBox.information(
+                self, "Concluído", f"{saved} arquivo(s) PDF salvo(s) separadamente em:\n{out_dir}"
+            )
+            QDesktopServices.openUrl(QUrl.fromLocalFile(out_dir))
+            return
+
+        out_path = self._ask_save_file(
+            "Salvar PDF", f"{self._default_output_basename()}_Final.pdf",
+            "Arquivos PDF (*.pdf)", ".pdf"
         )
         if not out_path:
             return
-        if not out_path.lower().endswith(".pdf"):
-            out_path += ".pdf"
 
         out_doc, _ = self._build_assembled_document(
             page_numbers=opts["page_numbers"], watermark=opts["watermark"]
@@ -1646,13 +1902,12 @@ class PDFStudio(QMainWindow):
             return
         if self.list_widget.count() == 0:
             return
-        out_path, _ = QFileDialog.getSaveFileName(
-            self, "Salvar PDF Pesquisável (OCR)", f"{self._default_output_basename()}_OCR.pdf", "Arquivos PDF (*.pdf)"
+        out_path = self._ask_save_file(
+            "Salvar PDF pesquisável (OCR)", f"{self._default_output_basename()}_OCR.pdf",
+            "Arquivos PDF (*.pdf)", ".pdf"
         )
         if not out_path:
             return
-        if not out_path.lower().endswith(".pdf"):
-            out_path += ".pdf"
         out_doc, _ = self._build_assembled_document()
         with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
             tmp_pdf_path = tmp.name
@@ -1678,13 +1933,12 @@ class PDFStudio(QMainWindow):
             return
         if self.list_widget.count() == 0:
             return
-        out_path, _ = QFileDialog.getSaveFileName(
-            self, "Exportar para Word (.docx)", f"{self._default_output_basename()}.docx", "Documentos Word (*.docx)"
+        out_path = self._ask_save_file(
+            "Salvar como Word (.docx)", f"{self._default_output_basename()}.docx",
+            "Documentos Word (*.docx)", ".docx"
         )
         if not out_path:
             return
-        if not out_path.lower().endswith(".docx"):
-            out_path += ".docx"
         out_doc, is_scanned = self._build_assembled_document()
         run_ocr = False
         if is_scanned and HAS_OCRMYPDF:
@@ -1828,12 +2082,16 @@ class PDFStudio(QMainWindow):
             "descartar": QColor("#FECACA"),
         }
         for item in selected:
+            meta = dict(item.data(Qt.UserRole))
             if tag_name in colors:
+                meta["tag"] = tag_name
                 item.setBackground(colors[tag_name])
                 item.setForeground(QColor("#111827"))
             else:
+                meta.pop("tag", None)
                 item.setBackground(QColor(0, 0, 0, 0))
                 item.setForeground(QColor("#E5E9F0" if self.dark_mode else "#1F2937"))
+            item.setData(Qt.UserRole, meta)
 
 
 
@@ -1929,8 +2187,166 @@ class PDFStudio(QMainWindow):
         QMessageBox.about(self, "Sobre o PDF Studio", msg)
 
 
+
+    # --- Recursos v1.9.0 ---
+
+    def insert_cover_page(self):
+        title, ok = QInputDialog.getText(self, "Gerar Página de Capa", "Título principal da capa:")
+        if not ok or not title.strip():
+            return
+        subtitle, _ = QInputDialog.getText(self, "Gerar Página de Capa", "Subtítulo (opcional):")
+        self._record_undo_state()
+        date_str = datetime.now().strftime("%d/%m/%Y")
+        label = f"Capa:\n{title.strip()[:18]}"
+        meta = {
+            "type": "cover", "path": "", "page": 0, "rotation": 0,
+            "label": label, "cover_title": title.strip(),
+            "cover_subtitle": subtitle.strip(), "cover_date": date_str
+        }
+        icon = make_blank_page_icon(int(150 * self.zoom_factor), int(210 * self.zoom_factor))
+        item = QListWidgetItem(icon, label)
+        item.setData(Qt.UserRole, meta)
+        self.list_widget.insertItem(0, item)
+        self._renumber_items()
+
+    def export_nup_pdf(self):
+        total = self.list_widget.count()
+        if total == 0:
+            QMessageBox.warning(self, "N-up", "Nenhuma página carregada.")
+            return
+        choice, ok = QInputDialog.getItem(
+            self, "Exportar N-up", "Páginas por folha A4:", ["2 páginas por folha", "4 páginas por folha"], 0, False
+        )
+        if not ok:
+            return
+        per_sheet = 2 if choice.startswith("2") else 4
+        out_path = self._ask_save_file(
+            "Salvar PDF (N-up)", f"{self._default_output_basename()}_{per_sheet}up.pdf",
+            "Arquivos PDF (*.pdf)", ".pdf"
+        )
+        if not out_path:
+            return
+
+        src_doc, _ = self._build_assembled_document()
+        dst_doc = pymupdf.open()
+        w, h = (842, 595) if per_sheet == 2 else (595, 842)
+        slots = (
+            [pymupdf.Rect(16, 16, w / 2 - 8, h - 16), pymupdf.Rect(w / 2 + 8, 16, w - 16, h - 16)]
+            if per_sheet == 2 else
+            [
+                pymupdf.Rect(14, 14, w / 2 - 7, h / 2 - 7),
+                pymupdf.Rect(w / 2 + 7, 14, w - 14, h / 2 - 7),
+                pymupdf.Rect(14, h / 2 + 7, w / 2 - 7, h - 14),
+                pymupdf.Rect(w / 2 + 7, h / 2 + 7, w - 14, h - 14),
+            ]
+        )
+
+        for i in range(0, len(src_doc), per_sheet):
+            sheet = dst_doc.new_page(width=w, height=h)
+            for j, slot in enumerate(slots):
+                if i + j < len(src_doc):
+                    sheet.show_pdf_page(slot, src_doc, i + j)
+
+        dst_doc.save(out_path, garbage=4, deflate=True)
+        dst_doc.close()
+        src_doc.close()
+        QMessageBox.information(self, "N-up Concluído", f"PDF {per_sheet} por folha salvo com sucesso!")
+
+    def toggle_autocrop_selected(self):
+        targets = self.list_widget.selectedItems()
+        if not targets:
+            QMessageBox.information(self, "Auto-Crop", "Selecione ao menos uma página PDF.")
+            return
+        self._record_undo_state()
+        for item in targets:
+            meta = dict(item.data(Qt.UserRole))
+            if meta.get("type", "pdf") != "pdf":
+                continue
+            stamps = list(meta.get("stamps", []))
+            if any(st.get("kind") == "crop" for st in stamps):
+                stamps = [st for st in stamps if st.get("kind") != "crop"]
+            else:
+                stamps.append({"kind": "crop"})
+            meta["stamps"] = stamps
+            item.setData(Qt.UserRole, meta)
+        self._renumber_items()
+        QMessageBox.information(
+            self, "Auto-Crop",
+            "Recorte automático de margens brancas alternado nas páginas selecionadas (aplicado ao salvar)."
+        )
+
+    def print_assembled_pdf(self):
+        if self.list_widget.count() == 0:
+            QMessageBox.warning(self, "Imprimir", "Nenhuma página carregada.")
+            return
+        if shutil.which("lp") is None:
+            QMessageBox.critical(self, "Imprimir", "Comando 'lp' (CUPS) não encontrado no sistema.")
+            return
+        out_doc, _ = self._build_assembled_document()
+        with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
+            tmp_pdf = tmp.name
+        out_doc.save(tmp_pdf)
+        out_doc.close()
+        res = subprocess.run(["lp", tmp_pdf], capture_output=True, text=True)
+        if res.returncode == 0:
+            QMessageBox.information(self, "Impressão", "Documento enviado para a impressora padrão!")
+        else:
+            QMessageBox.critical(self, "Erro ao imprimir", res.stderr.strip() or "Falha no comando lp.")
+
+    def filter_by_tag(self, tag_name):
+        for i in range(self.list_widget.count()):
+            item = self.list_widget.item(i)
+            meta = item.data(Qt.UserRole)
+            if tag_name is None:
+                item.setHidden(False)
+            else:
+                item.setHidden(meta.get("tag") != tag_name)
+
+    def update_from_github(self):
+        repo_dir = os.path.expanduser("~/Apps/pdf-studio")
+        if not os.path.isdir(repo_dir):
+            QMessageBox.warning(self, "Atualizar", f"Repositório não encontrado em {repo_dir}.")
+            return
+        res = subprocess.run(["git", "-C", repo_dir, "pull"], capture_output=True, text=True)
+        if res.returncode != 0:
+            QMessageBox.critical(self, "Erro ao atualizar", res.stderr.strip() or res.stdout.strip())
+            return
+        src = os.path.join(repo_dir, "pdf_studio.py")
+        dst = os.path.expanduser("~/bin/pdf-studio.py")
+        if os.path.isfile(src):
+            shutil.copy2(src, dst)
+        QMessageBox.information(
+            self, "Atualização",
+            f"Concluído:\n{res.stdout.strip()}\n\nFeche e abra o PDF Studio para usar a versão atualizada."
+        )
+
+    def _save_session(self):
+        paths = []
+        seen = set()
+        for i in range(self.list_widget.count()):
+            p = self.list_widget.item(i).data(Qt.UserRole).get("path", "")
+            if p and os.path.isfile(p) and p not in seen:
+                seen.add(p)
+                paths.append(p)
+        try:
+            os.makedirs(CONFIG_DIR, exist_ok=True)
+            with open(SESSION_FILE, "w", encoding="utf-8") as f:
+                json.dump(paths, f, indent=2)
+        except Exception:
+            pass
+
+    def closeEvent(self, event):
+        self._save_session()
+        self._save_settings()
+        super().closeEvent(event)
+
+
 if __name__ == "__main__":
     app = QApplication(sys.argv)
+    translator = QTranslator(app)
+    tr_path = QLibraryInfo.location(QLibraryInfo.TranslationsPath)
+    if translator.load(QLocale("pt_BR"), "qtbase", "_", tr_path) or translator.load(QLocale("pt_BR"), "qt", "_", tr_path):
+        app.installTranslator(translator)
     window = PDFStudio(sys.argv[1:])
     window.showMaximized()
     sys.exit(app.exec_())
