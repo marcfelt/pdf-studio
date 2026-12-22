@@ -1,17 +1,214 @@
 import sys
 import os
+import shutil
 import tempfile
 import subprocess
+from xml.sax.saxutils import escape as xml_escape
 import pymupdf
 from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QListWidget, QListWidgetItem,
     QToolBar, QFileDialog, QComboBox, QLabel, QMessageBox,
-    QAbstractItemView, QAction, QShortcut
+    QAbstractItemView, QAction, QShortcut, QProgressDialog,
+    QToolButton
 )
-from PyQt5.QtGui import QIcon, QPixmap, QImage, QKeySequence
-from PyQt5.QtCore import Qt, QSize
+from PyQt5.QtGui import QIcon, QPixmap, QImage, QKeySequence, QDesktopServices, QPainter
+from PyQt5.QtCore import Qt, QSize, QThread, pyqtSignal, QUrl, QByteArray
+from PyQt5.QtSvg import QSvgRenderer
 
-APP_VERSION = "1.1.0"
+try:
+    from pdf2docx import Converter as DocxConverter
+    HAS_PDF2DOCX = True
+except ImportError:
+    HAS_PDF2DOCX = False
+
+HAS_OCRMYPDF = shutil.which("ocrmypdf") is not None
+ONLYOFFICE_X2T = "/opt/onlyoffice/desktopeditors/converter/x2t"
+HAS_ONLYOFFICE_X2T = False
+HAS_LIBREOFFICE = shutil.which("libreoffice") is not None
+APP_VERSION = "1.4.2"
+
+
+# --- Ícones SVG minimalistas embutidos (sem dependências externas) ---
+SVG_ICONS = {
+    "add": '<path d="M12 5v14M5 12h14"/>',
+    "batch": '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 11v6M9.5 14.5L12 17l2.5-2.5"/>',
+    "undo": '<path d="M9 14L4 9l5-5"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/>',
+    "redo": '<path d="M15 14l5-5-5-5"/><path d="M4 20v-7a4 4 0 0 1 4-4h12"/>',
+    "rot_l": '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/>',
+    "rot_r": '<path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/>',
+    "copy": '<rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
+    "trash": '<path d="M3 6h18"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/>',
+    "zoom_out": '<circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35M8 11h6"/>',
+    "zoom_in": '<circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35M11 8v6M8 11h6"/>',
+    "save": '<path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><path d="M17 21v-8H7v8M7 3v5h8"/>',
+    "ocr": '<path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2"/><path d="M7 12h10M9 8h6M9 16h4"/>',
+    "word": '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M8 13l1.5 5 1.5-4 1.5 4 1.5-5"/>',
+}
+
+
+def make_svg_icon(name, color="#2C3E50", size=22):
+    body = SVG_ICONS[name]
+    svg = (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" '
+        f'viewBox="0 0 24 24" fill="none" stroke="{color}" stroke-width="2" '
+        f'stroke-linecap="round" stroke-linejoin="round">{body}</svg>'
+    )
+    renderer = QSvgRenderer(QByteArray(svg.encode("utf-8")))
+    pixmap = QPixmap(size, size)
+    pixmap.fill(Qt.transparent)
+    painter = QPainter(pixmap)
+    renderer.render(painter)
+    painter.end()
+    return QIcon(pixmap)
+
+
+class BatchToPdfWorker(QThread):
+    status = pyqtSignal(str)
+    finished = pyqtSignal(list, list)
+
+    def __init__(self, file_paths, out_dir):
+        super().__init__()
+        self.file_paths = file_paths
+        self.out_dir = out_dir
+
+    def _convert_with_x2t(self, src_path, out_pdf_path):
+        converter_dir = os.path.dirname(ONLYOFFICE_X2T)
+        env = os.environ.copy()
+        ld_path = env.get("LD_LIBRARY_PATH", "")
+        env["LD_LIBRARY_PATH"] = f"{converter_dir}:{ld_path}" if ld_path else converter_dir
+
+        return subprocess.run(
+            [ONLYOFFICE_X2T, src_path, out_pdf_path],
+            capture_output=True,
+            text=True,
+            env=env,
+            cwd=converter_dir
+        )
+
+    def _convert_with_libreoffice(self, src_path):
+        cmd = [
+            "libreoffice",
+            "--headless",
+            "--convert-to", "pdf",
+            "--outdir", self.out_dir,
+            src_path
+        ]
+        return subprocess.run(cmd, capture_output=True, text=True)
+
+    def run(self):
+        generated = []
+        failed = []
+        total = len(self.file_paths)
+        engine_label = "OnlyOffice" if HAS_ONLYOFFICE_X2T else "LibreOffice"
+
+        for idx, src_path in enumerate(self.file_paths, start=1):
+            name = os.path.basename(src_path)
+            base = os.path.splitext(name)[0]
+            expected_pdf = os.path.join(self.out_dir, f"{base}.pdf")
+            self.status.emit(f"Convertendo ({idx}/{total}) via {engine_label}:\n{name}")
+
+            try:
+                if HAS_ONLYOFFICE_X2T:
+                    res = self._convert_with_x2t(src_path, expected_pdf)
+                else:
+                    res = self._convert_with_libreoffice(src_path)
+
+                if res.returncode == 0 and os.path.isfile(expected_pdf):
+                    generated.append(expected_pdf)
+                else:
+                    err = res.stderr.strip() or res.stdout.strip() or f"Código de saída {res.returncode}"
+                    failed.append(f"{name}: {err}")
+            except Exception as e:
+                failed.append(f"{name}: {e}")
+
+        self.finished.emit(generated, failed)
+
+
+class DocxExportWorker(QThread):
+    status = pyqtSignal(str)
+    finished = pyqtSignal(str, bool)
+    error = pyqtSignal(str)
+
+    def __init__(self, temp_pdf_path, out_docx_path, run_ocr=False):
+        super().__init__()
+        self.temp_pdf_path = temp_pdf_path
+        self.out_docx_path = out_docx_path
+        self.run_ocr = run_ocr
+
+    def run(self):
+        ocr_pdf_path = None
+        source_for_docx = self.temp_pdf_path
+        ocr_applied = False
+
+        try:
+            if self.run_ocr:
+                self.status.emit("Aplicando reconhecimento de texto (OCR em português)...\nIsso pode levar alguns segundos.")
+                with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp_ocr:
+                    ocr_pdf_path = tmp_ocr.name
+
+                cmd = [
+                    "ocrmypdf",
+                    "-l", "por",
+                    "--skip-text",
+                    "--optimize", "1",
+                    self.temp_pdf_path,
+                    ocr_pdf_path
+                ]
+                res = subprocess.run(cmd, capture_output=True, text=True)
+                if res.returncode != 0:
+                    raise RuntimeError(res.stderr.strip() or "Falha ao executar ocrmypdf.")
+
+                source_for_docx = ocr_pdf_path
+                ocr_applied = True
+
+            self.status.emit("Convertendo estrutura para Word editável (.docx)...")
+            cv = DocxConverter(source_for_docx)
+            cv.convert(self.out_docx_path)
+            cv.close()
+
+            self.finished.emit(self.out_docx_path, ocr_applied)
+        except Exception as e:
+            self.error.emit(str(e))
+        finally:
+            for p in (self.temp_pdf_path, ocr_pdf_path):
+                if p and os.path.exists(p):
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
+
+
+class OcrPdfWorker(QThread):
+    finished = pyqtSignal(str)
+    error = pyqtSignal(str)
+
+    def __init__(self, temp_pdf_path, out_pdf_path):
+        super().__init__()
+        self.temp_pdf_path = temp_pdf_path
+        self.out_pdf_path = out_pdf_path
+
+    def run(self):
+        try:
+            cmd = [
+                "ocrmypdf",
+                "-l", "por",
+                "--skip-text",
+                "--optimize", "1",
+                self.temp_pdf_path,
+                self.out_pdf_path
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            if res.returncode != 0:
+                raise RuntimeError(res.stderr.strip() or "Falha ao aplicar OCR no PDF.")
+            self.finished.emit(self.out_pdf_path)
+        except Exception as e:
+            self.error.emit(str(e))
+        finally:
+            if os.path.exists(self.temp_pdf_path):
+                try:
+                    os.remove(self.temp_pdf_path)
+                except OSError:
+                    pass
 
 
 class PageListWidget(QListWidget):
@@ -40,7 +237,7 @@ class PageListWidget(QListWidget):
 class PDFStudio(QMainWindow):
     def __init__(self, initial_files=None):
         super().__init__()
-        self.setWindowTitle(f"PDF Studio v{APP_VERSION} - Organizar & Compactar")
+        self.setWindowTitle(f"PDF Studio v{APP_VERSION} - Organizar, Converter & OCR")
         self.resize(1180, 720)
         self.zoom_factor = 1.0
 
@@ -48,6 +245,11 @@ class PDFStudio(QMainWindow):
         self._redo_stack = []
         self._max_history = 50
         self._icon_cache = {}
+        self._worker = None
+        self._progress_dialog = None
+        self._last_batch_out_dir = ""
+
+        self._apply_modern_style()
 
         self.list_widget = PageListWidget(
             self.change_zoom,
@@ -58,11 +260,20 @@ class PDFStudio(QMainWindow):
         self.list_widget.setMovement(QListWidget.Snap)
         self.list_widget.setDragDropMode(QAbstractItemView.InternalMove)
         self.list_widget.setSelectionMode(QAbstractItemView.ExtendedSelection)
-        self.list_widget.setSpacing(10)
+        self.list_widget.setSpacing(12)
         self._apply_grid_dimensions()
         self.setCentralWidget(self.list_widget)
 
         # Atalhos de teclado
+        self.shortcut_open = QShortcut(QKeySequence.Open, self)
+        self.shortcut_open.activated.connect(self.dialog_add_pdfs)
+
+        self.shortcut_save = QShortcut(QKeySequence.Save, self)
+        self.shortcut_save.activated.connect(self.save_pdf)
+
+        self.shortcut_select_all = QShortcut(QKeySequence.SelectAll, self.list_widget)
+        self.shortcut_select_all.activated.connect(self.list_widget.selectAll)
+
         self.shortcut_delete = QShortcut(QKeySequence(Qt.Key_Delete), self.list_widget)
         self.shortcut_delete.activated.connect(self.remove_selected)
 
@@ -86,82 +297,190 @@ class PDFStudio(QMainWindow):
                 if os.path.isfile(f) and f.lower().endswith(".pdf"):
                     self.load_pdf(f, record_history=False)
 
+    def _apply_modern_style(self):
+        self.setStyleSheet("""
+            QToolBar {
+                background-color: #F4F6F9;
+                border-bottom: 1px solid #D5DCE6;
+                padding: 5px 8px;
+                spacing: 4px;
+            }
+            QToolBar::separator {
+                background-color: #CBD3DE;
+                width: 1px;
+                margin: 5px 6px;
+            }
+            QToolButton {
+                background-color: transparent;
+                border: 1px solid transparent;
+                border-radius: 6px;
+                padding: 5px 8px;
+                color: #1F2937;
+                font-size: 12px;
+                font-weight: 500;
+            }
+            QToolButton:hover {
+                background-color: #E3E8F0;
+                border-color: #CBD5E1;
+            }
+            QToolButton:pressed {
+                background-color: #D1D9E6;
+            }
+            QToolButton:disabled {
+                color: #9CA3AF;
+            }
+            QComboBox {
+                background-color: #FFFFFF;
+                border: 1px solid #CBD5E1;
+                border-radius: 6px;
+                padding: 4px 8px;
+                color: #1F2937;
+                font-size: 12px;
+                min-height: 22px;
+            }
+            QComboBox:hover {
+                border-color: #3B82F6;
+            }
+            QLabel {
+                color: #374151;
+                font-size: 12px;
+                font-weight: 500;
+            }
+            QListWidget {
+                background-color: #ECEFF4;
+                border: none;
+                padding: 10px;
+            }
+            QListWidget::item {
+                border-radius: 6px;
+                padding: 6px;
+                color: #1F2937;
+            }
+            QListWidget::item:selected {
+                background-color: #DBEAFE;
+                border: 1px solid #3B82F6;
+                color: #1E3A8A;
+            }
+            QListWidget::item:hover:!selected {
+                background-color: #E2E8F0;
+            }
+        """)
+
     def _apply_grid_dimensions(self):
         icon_w = int(150 * self.zoom_factor)
         icon_h = int(210 * self.zoom_factor)
         self.list_widget.setIconSize(QSize(icon_w, icon_h))
         self.list_widget.setGridSize(QSize(icon_w + 30, icon_h + 45))
 
+    def _add_tb_action(self, tb, icon_name, text, tooltip, callback, color="#334155", icon_only=False):
+        icon = make_svg_icon(icon_name, color=color, size=19)
+        action = QAction(icon, "" if icon_only else text, self)
+        action.setToolTip(tooltip)
+        action.triggered.connect(callback)
+        tb.addAction(action)
+        btn = tb.widgetForAction(action)
+        if isinstance(btn, QToolButton):
+            if icon_only:
+                btn.setToolButtonStyle(Qt.ToolButtonIconOnly)
+                btn.setFixedSize(34, 32)
+            else:
+                btn.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        return action
+
     def _setup_toolbar(self):
         tb = QToolBar("Ferramentas")
         tb.setMovable(False)
+        tb.setIconSize(QSize(19, 19))
         self.addToolBar(tb)
 
-        act_add = QAction("➕ Adicionar PDFs", self)
-        act_add.triggered.connect(self.dialog_add_pdfs)
-        tb.addAction(act_add)
+        self._add_tb_action(
+            tb, "add", "Adicionar PDFs", "Adicionar arquivos PDF (Ctrl+O)",
+            self.dialog_add_pdfs, color="#2563EB"
+        )
+
+        self._add_tb_action(
+            tb, "batch", "Lote → PDF",
+            "Converter vários arquivos do Office/LibreOffice para PDF em lote (via OnlyOffice)",
+            self.batch_convert_to_pdf, color="#0F766E"
+        )
 
         tb.addSeparator()
 
-        self.act_undo = QAction("↩️ Desfazer", self)
-        self.act_undo.setToolTip("Desfazer última ação (Ctrl+Z)")
-        self.act_undo.triggered.connect(self.undo)
-        tb.addAction(self.act_undo)
+        self.act_undo = self._add_tb_action(
+            tb, "undo", "", "Desfazer última ação (Ctrl+Z)",
+            self.undo, color="#475569", icon_only=True
+        )
 
-        self.act_redo = QAction("↪️ Refazer", self)
-        self.act_redo.setToolTip("Refazer ação desfeita (Ctrl+Y)")
-        self.act_redo.triggered.connect(self.redo)
-        tb.addAction(self.act_redo)
-
-        tb.addSeparator()
-
-        act_rot_l = QAction("↺ Girar -90°", self)
-        act_rot_l.triggered.connect(lambda: self.rotate_selected(-90))
-        tb.addAction(act_rot_l)
-
-        act_rot_r = QAction("↻ Girar +90°", self)
-        act_rot_r.triggered.connect(lambda: self.rotate_selected(90))
-        tb.addAction(act_rot_r)
-
-        act_dup = QAction("📑 Duplicar", self)
-        act_dup.setToolTip("Duplicar páginas selecionadas (Ctrl+D)")
-        act_dup.triggered.connect(self.duplicate_selected)
-        tb.addAction(act_dup)
-
-        act_del = QAction("🗑️ Remover", self)
-        act_del.setToolTip("Remover páginas selecionadas (Del)")
-        act_del.triggered.connect(self.remove_selected)
-        tb.addAction(act_del)
+        self.act_redo = self._add_tb_action(
+            tb, "redo", "", "Refazer ação desfeita (Ctrl+Y)",
+            self.redo, color="#475569", icon_only=True
+        )
 
         tb.addSeparator()
 
-        act_zoom_out = QAction("🔍-", self)
-        act_zoom_out.setToolTip("Diminuir zoom (Ctrl + Scroll)")
-        act_zoom_out.triggered.connect(lambda: self.change_zoom(-0.15))
-        tb.addAction(act_zoom_out)
+        self._add_tb_action(
+            tb, "rot_l", "-90°", "Girar páginas selecionadas 90° à esquerda",
+            lambda: self.rotate_selected(-90), color="#334155"
+        )
+
+        self._add_tb_action(
+            tb, "rot_r", "+90°", "Girar páginas selecionadas 90° à direita",
+            lambda: self.rotate_selected(90), color="#334155"
+        )
+
+        self._add_tb_action(
+            tb, "copy", "", "Duplicar páginas selecionadas (Ctrl+D)",
+            self.duplicate_selected, color="#334155", icon_only=True
+        )
+
+        self._add_tb_action(
+            tb, "trash", "", "Remover páginas selecionadas (Del)",
+            self.remove_selected, color="#DC2626", icon_only=True
+        )
+
+        tb.addSeparator()
+
+        self._add_tb_action(
+            tb, "zoom_out", "", "Diminuir zoom (Ctrl + Scroll)",
+            lambda: self.change_zoom(-0.15), color="#475569", icon_only=True
+        )
 
         self.lbl_zoom = QLabel(" 100% ")
         tb.addWidget(self.lbl_zoom)
 
-        act_zoom_in = QAction("🔍+", self)
-        act_zoom_in.setToolTip("Aumentar zoom (Ctrl + Scroll)")
-        act_zoom_in.triggered.connect(lambda: self.change_zoom(0.15))
-        tb.addAction(act_zoom_in)
+        self._add_tb_action(
+            tb, "zoom_in", "", "Aumentar zoom (Ctrl + Scroll)",
+            lambda: self.change_zoom(0.15), color="#475569", icon_only=True
+        )
 
         tb.addSeparator()
-        tb.addWidget(QLabel("  Compactação: "))
+        tb.addWidget(QLabel("  Qualidade: "))
 
         self.combo_quality = QComboBox()
         self.combo_quality.addItem("Original (Sem compactar)", None)
-        self.combo_quality.addItem("Alta Qualidade - 300 dpi (Compactação leve)", "/printer")
-        self.combo_quality.addItem("Média Qualidade - 150 dpi (Padrão / E-book)", "/ebook")
-        self.combo_quality.addItem("Baixa Qualidade - 72 dpi (Compactação máxima)", "/screen")
+        self.combo_quality.addItem("Alta - 300 dpi (Leve)", "/printer")
+        self.combo_quality.addItem("Média - 150 dpi (Padrão)", "/ebook")
+        self.combo_quality.addItem("Baixa - 72 dpi (Máxima)", "/screen")
         tb.addWidget(self.combo_quality)
 
         tb.addSeparator()
-        act_save = QAction("💾 Salvar PDF Final", self)
-        act_save.triggered.connect(self.save_pdf)
-        tb.addAction(act_save)
+
+        self._add_tb_action(
+            tb, "save", "", "Salvar PDF final (Ctrl+S)",
+            self.save_pdf, color="#2563EB", icon_only=True
+        )
+
+        self._add_tb_action(
+            tb, "ocr", "OCR",
+            "Aplicar reconhecimento de texto (OCR em português) e salvar PDF pesquisável",
+            self.export_searchable_pdf, color="#7C3AED"
+        )
+
+        self._add_tb_action(
+            tb, "word", "Word (.docx)",
+            "Converter páginas atuais para Word editável (com OCR automático se escaneado)",
+            self.export_docx, color="#1D4ED8"
+        )
 
     # --- Histórico (Desfazer / Refazer) ---
 
@@ -340,23 +659,77 @@ class PDFStudio(QMainWindow):
         for item in selected:
             self.list_widget.takeItem(self.list_widget.row(item))
 
-    # --- Exportação ---
+    # --- Conversão em Lote (OnlyOffice x2t -> PDF, fallback LibreOffice) ---
 
-    def save_pdf(self):
-        if self.list_widget.count() == 0:
-            QMessageBox.warning(self, "Aviso", "Nenhuma página para salvar.")
+    def batch_convert_to_pdf(self):
+        if not HAS_ONLYOFFICE_X2T and not HAS_LIBREOFFICE:
+            QMessageBox.critical(
+                self, "Conversor não encontrado",
+                "Nem o OnlyOffice (x2t) nem o LibreOffice foram encontrados no sistema."
+            )
             return
 
-        out_path, _ = QFileDialog.getSaveFileName(
-            self, "Salvar PDF Final", "Documento_Final.pdf", "Arquivos PDF (*.pdf)"
+        filtro = (
+            "Documentos Office / LibreOffice ("
+            "*.docx *.doc *.odt *.rtf *.xlsx *.xls *.ods *.pptx *.ppt *.odp *.csv *.txt);;"
+            "Todos os arquivos (*.*)"
         )
-        if not out_path:
+        files, _ = QFileDialog.getOpenFileNames(
+            self, "Selecionar arquivos para converter em PDF", "", filtro
+        )
+        if not files:
             return
-        if not out_path.lower().endswith(".pdf"):
-            out_path += ".pdf"
 
+        default_dir = os.path.dirname(files[0])
+        out_dir = QFileDialog.getExistingDirectory(
+            self, "Escolher pasta para salvar os PDFs gerados", default_dir
+        )
+        if not out_dir:
+            return
+
+        self._last_batch_out_dir = out_dir
+        self._show_progress(
+            "Convertendo em Lote",
+            f"Preparando conversão de {len(files)} arquivo(s) para PDF..."
+        )
+
+        self._worker = BatchToPdfWorker(files, out_dir)
+        self._worker.status.connect(self._progress_dialog.setLabelText)
+        self._worker.finished.connect(self._on_batch_finished)
+        self._worker.start()
+
+    def _on_batch_finished(self, generated, failed):
+        self._close_progress()
+
+        msg = f"Conversão concluída!\n\nPDFs gerados: {len(generated)}"
+        if failed:
+            detalhes = "\n".join(failed[:5])
+            if len(failed) > 5:
+                detalhes += f"\n... e mais {len(failed) - 5} erro(s)."
+            msg += f"\nFalhas: {len(failed)}\n\n{detalhes}"
+
+        if generated:
+            msg += "\n\nDeseja carregar os PDFs gerados na grade do PDF Studio agora?"
+            resp = QMessageBox.question(
+                self, "Conversão em Lote", msg,
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No
+            )
+            if resp == QMessageBox.Yes:
+                self._record_undo_state()
+                for pdf_path in generated:
+                    self.load_pdf(pdf_path, record_history=False)
+            elif self._last_batch_out_dir:
+                QDesktopServices.openUrl(QUrl.fromLocalFile(self._last_batch_out_dir))
+        else:
+            QMessageBox.warning(self, "Conversão em Lote", msg)
+
+    # --- Exportação & OCR ---
+
+    def _build_assembled_document(self):
         out_doc = pymupdf.open()
         opened_docs = {}
+        pages_without_text = 0
 
         for i in range(self.list_widget.count()):
             meta = self.list_widget.item(i).data(Qt.UserRole)
@@ -365,9 +738,48 @@ class PDFStudio(QMainWindow):
                 opened_docs[src_path] = pymupdf.open(src_path)
             out_doc.insert_pdf(opened_docs[src_path], from_page=meta["page"], to_page=meta["page"])
             out_doc[-1].set_rotation(meta["rotation"])
+            if len(out_doc[-1].get_text("text").strip()) < 10:
+                pages_without_text += 1
 
         for d in opened_docs.values():
             d.close()
+
+        is_scanned = (pages_without_text > 0)
+        return out_doc, is_scanned
+
+    def _default_output_basename(self):
+        if self.list_widget.count() > 0:
+            first_meta = self.list_widget.item(0).data(Qt.UserRole)
+            if first_meta and first_meta.get("path"):
+                return os.path.splitext(os.path.basename(first_meta["path"]))[0]
+        return "Documento_Final"
+
+    def _show_progress(self, title, text):
+        self._progress_dialog = QProgressDialog(text, None, 0, 0, self)
+        self._progress_dialog.setWindowTitle(title)
+        self._progress_dialog.setWindowModality(Qt.WindowModal)
+        self._progress_dialog.setCancelButton(None)
+        self._progress_dialog.show()
+
+    def _close_progress(self):
+        if self._progress_dialog:
+            self._progress_dialog.close()
+            self._progress_dialog = None
+
+    def save_pdf(self):
+        if self.list_widget.count() == 0:
+            QMessageBox.warning(self, "Aviso", "Nenhuma página para salvar.")
+            return
+
+        out_path, _ = QFileDialog.getSaveFileName(
+            self, "Salvar PDF Final", f"{self._default_output_basename()}_Final.pdf", "Arquivos PDF (*.pdf)"
+        )
+        if not out_path:
+            return
+        if not out_path.lower().endswith(".pdf"):
+            out_path += ".pdf"
+
+        out_doc, _ = self._build_assembled_document()
 
         preset = self.combo_quality.currentData()
         if preset is None:
@@ -392,9 +804,141 @@ class PDFStudio(QMainWindow):
             self, "Concluído", f"PDF salvo com sucesso!\nTamanho final: {size_mb:.2f} MB"
         )
 
+    def export_searchable_pdf(self):
+        if not HAS_OCRMYPDF:
+            QMessageBox.critical(
+                self, "OCR Indisponível",
+                "O programa 'ocrmypdf' não foi encontrado.\nInstale via terminal: sudo apt install ocrmypdf tesseract-ocr-por"
+            )
+            return
+
+        if self.list_widget.count() == 0:
+            QMessageBox.warning(self, "Aviso", "Nenhuma página para processar.")
+            return
+
+        out_path, _ = QFileDialog.getSaveFileName(
+            self, "Salvar PDF Pesquisável (OCR)", f"{self._default_output_basename()}_OCR.pdf", "Arquivos PDF (*.pdf)"
+        )
+        if not out_path:
+            return
+        if not out_path.lower().endswith(".pdf"):
+            out_path += ".pdf"
+
+        out_doc, _ = self._build_assembled_document()
+        with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
+            tmp_pdf_path = tmp.name
+        out_doc.save(tmp_pdf_path)
+        out_doc.close()
+
+        self._show_progress(
+            "Aplicando OCR",
+            "Reconhecendo texto das páginas (OCR em português)...\nAguarde alguns instantes."
+        )
+
+        self._worker = OcrPdfWorker(tmp_pdf_path, out_path)
+        self._worker.finished.connect(self._on_ocr_pdf_finished)
+        self._worker.error.connect(self._on_worker_error)
+        self._worker.start()
+
+    def _on_ocr_pdf_finished(self, out_path):
+        self._close_progress()
+        size_mb = os.path.getsize(out_path) / (1024 * 1024)
+        resp = QMessageBox.question(
+            self,
+            "OCR Concluído",
+            f"PDF pesquisável salvo com sucesso!\nTamanho: {size_mb:.2f} MB\n\nDeseja abrir o arquivo agora?",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.Yes
+        )
+        if resp == QMessageBox.Yes:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(out_path))
+
+    def export_docx(self):
+        if not HAS_PDF2DOCX:
+            QMessageBox.critical(
+                self, "Dependência Ausente",
+                "A biblioteca 'pdf2docx' não está instalada no ambiente virtual."
+            )
+            return
+
+        if self.list_widget.count() == 0:
+            QMessageBox.warning(self, "Aviso", "Nenhuma página para converter.")
+            return
+
+        out_path, _ = QFileDialog.getSaveFileName(
+            self, "Exportar para Word (.docx)", f"{self._default_output_basename()}.docx", "Documentos Word (*.docx)"
+        )
+        if not out_path:
+            return
+        if not out_path.lower().endswith(".docx"):
+            out_path += ".docx"
+
+        out_doc, is_scanned = self._build_assembled_document()
+        run_ocr = False
+
+        if is_scanned:
+            if HAS_OCRMYPDF:
+                reply = QMessageBox.question(
+                    self,
+                    "PDF Escaneado Detectado",
+                    "Uma ou mais páginas parecem ser imagens escaneadas (sem texto selecionável).\n\n"
+                    "Deseja aplicar OCR em português automaticamente antes de converter para Word?",
+                    QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel,
+                    QMessageBox.Yes
+                )
+                if reply == QMessageBox.Cancel:
+                    out_doc.close()
+                    return
+                run_ocr = (reply == QMessageBox.Yes)
+            else:
+                QMessageBox.warning(
+                    self,
+                    "PDF Escaneado",
+                    "Este PDF parece ser escaneado e o 'ocrmypdf' não está instalado.\n"
+                    "O arquivo Word será gerado apenas com imagens."
+                )
+
+        with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
+            tmp_pdf_path = tmp.name
+        out_doc.save(tmp_pdf_path)
+        out_doc.close()
+
+        self._show_progress(
+            "Exportando para Word",
+            "Preparando conversão para Word editável (.docx)..."
+        )
+
+        self._worker = DocxExportWorker(tmp_pdf_path, out_path, run_ocr=run_ocr)
+        self._worker.status.connect(self._progress_dialog.setLabelText)
+        self._worker.finished.connect(self._on_docx_finished)
+        self._worker.error.connect(self._on_worker_error)
+        self._worker.start()
+
+    def _on_docx_finished(self, out_path, ocr_applied):
+        self._close_progress()
+        size_mb = os.path.getsize(out_path) / (1024 * 1024)
+        extra = "\n(OCR em português aplicado antes da conversão)" if ocr_applied else ""
+
+        resp = QMessageBox.question(
+            self,
+            "Conversão Concluída",
+            f"Documento Word salvo com sucesso!\nTamanho: {size_mb:.2f} MB{extra}\n\n"
+            "Deseja abrir o arquivo agora?",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.Yes
+        )
+        if resp == QMessageBox.Yes:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(out_path))
+
+    def _on_worker_error(self, err_msg):
+        self._close_progress()
+        QMessageBox.critical(
+            self, "Erro no Processamento", f"Ocorreu um erro durante a operação:\n{err_msg}"
+        )
+
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
     window = PDFStudio(sys.argv[1:])
-    window.show()
+    window.showMaximized()
     sys.exit(app.exec_())

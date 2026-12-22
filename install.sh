@@ -1,52 +1,56 @@
-#!/bin/bash
+#!/usr/bin/env bash
 set -e
 
-INSTALL_DIR="$HOME/.local/share/pdf-studio"
-VENV_DIR="$INSTALL_DIR/venv"
+APP_DIR="$HOME/bin"
+VENV_DIR="$APP_DIR/pdf-studio-env"
+SCRIPT_DEST="$APP_DIR/pdf-studio.py"
 ICON_DIR="$HOME/.local/share/icons"
-APP_DIR="$HOME/.local/share/applications"
-NEMO_DIR="$HOME/.local/share/nemo/actions"
+DESKTOP_DIR="$HOME/.local/share/applications"
+NEMO_ACTION_DIR="$HOME/.local/share/nemo/actions"
 
-echo "1. Instalando dependências do sistema (PyQt5 e Ghostscript)..."
-sudo apt update && sudo apt install -y python3-pyqt5 python3-venv python3-full ghostscript
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-echo "2. Copiando arquivos do PDF Studio..."
-mkdir -p "$INSTALL_DIR" "$ICON_DIR" "$APP_DIR" "$NEMO_DIR"
-cp pdf_studio.py "$INSTALL_DIR/pdf_studio.py"
-cp pdf-studio.svg "$ICON_DIR/pdf-studio.svg"
+echo "=== Instalando dependências do sistema (Linux Mint / Ubuntu) ==="
+sudo apt update
+sudo apt install -y python3-venv python3-pyqt5 python3-opencv ghostscript ocrmypdf tesseract-ocr-por libreoffice-writer libreoffice-calc libreoffice-impress
 
-echo "3. Criando ambiente virtual Python..."
+echo "=== Criando diretórios locais ==="
+mkdir -p "$APP_DIR" "$ICON_DIR" "$DESKTOP_DIR" "$NEMO_ACTION_DIR"
+
+echo "=== Configurando ambiente virtual Python (herdado do sistema, sem pacotes AVX2) ==="
 python3 -m venv --system-site-packages "$VENV_DIR"
-"$VENV_DIR/bin/pip" install --upgrade pip -r requirements.txt
+"$VENV_DIR/bin/pip" install --upgrade pip
+"$VENV_DIR/bin/pip" install pymupdf python-docx fire termcolor
+"$VENV_DIR/bin/pip" install --no-deps pdf2docx
 
-echo "4. Criando atalho no Menu Iniciar..."
-cat << EOL > "$APP_DIR/pdf-studio.desktop"
+echo "=== Copiando script e ícone ==="
+cp "$REPO_DIR/pdf_studio.py" "$SCRIPT_DEST"
+chmod +x "$SCRIPT_DEST"
+cp "$REPO_DIR/pdf-studio.svg" "$ICON_DIR/pdf-studio.svg"
+
+echo "=== Criando atalho no Menu Iniciar ==="
+cat << DESKTOP > "$DESKTOP_DIR/pdf-studio.desktop"
 [Desktop Entry]
 Name=PDF Studio
-GenericName=Organizador e Compactador de PDF
-Comment=Organize, gire, una e compacte arquivos PDF
-Exec=$VENV_DIR/bin/python $INSTALL_DIR/pdf_studio.py %F
+Comment=Organizar, girar, converter para Word, OCR, lote e compactar arquivos PDF
+Exec=$VENV_DIR/bin/python $SCRIPT_DEST %F
 Icon=$ICON_DIR/pdf-studio.svg
 Terminal=false
 Type=Application
 Categories=Office;Utility;
 MimeType=application/pdf;
-StartupNotify=true
-EOL
-chmod +x "$APP_DIR/pdf-studio.desktop"
-update-desktop-database "$APP_DIR" || true
+DESKTOP
 
-echo "5. Configurando ação no gerenciador de arquivos Nemo..."
-cat << EOL > "$NEMO_DIR/pdf-studio.nemo_action"
+echo "=== Criando ação de contexto no Nemo ==="
+cat << NEMO > "$NEMO_ACTION_DIR/pdf-studio.nemo_action"
 [Nemo Action]
-Name=Abrir no PDF Studio (Organizar e Compactar)...
-Comment=Reordena, gira, exclui páginas e compacta o PDF final
-Exec=$VENV_DIR/bin/python $INSTALL_DIR/pdf_studio.py %F
-Icon-Name=$ICON_DIR/pdf-studio.svg
+Name=Abrir no PDF Studio
+Comment=Organizar, unir, converter ou compactar PDF(s) no PDF Studio
+Exec=$VENV_DIR/bin/python $SCRIPT_DEST %F
+Icon-Name=pdf-studio
 Selection=notnone
 Extensions=pdf;
 Quote=double
-EOL
+NEMO
 
-nemo -q 2>/dev/null || true
-echo "Instalação concluída! Procure por 'PDF Studio' no Menu Iniciar ou clique com o botão direito em um PDF no Nemo."
+echo "=== Instalação concluída com sucesso! ==="
